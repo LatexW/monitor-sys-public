@@ -1,0 +1,143 @@
+name: Deploy to Production Server
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch: # Allows manual trigger
+
+jobs:
+  build_and_test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: mbstring, intl, pdo_sqlite, bcmath, gd, fileinfo
+          coverage: none
+
+      - name: Copy .env file
+        run: |
+          cp .env.example .env
+
+      - name: Install Composer dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist --optimize-autoloader
+
+      - name: Generate application key
+        run: php artisan key:generate
+
+      - name: Create SQLite database
+        run: touch database/database.sqlite
+
+      - name: Run database migrations
+        run: php artisan migrate --force
+
+      - name: Run database seeders
+        run: php artisan db:seed --force
+
+      - name: Clear and cache config
+        run: |
+          php artisan config:cache
+          php artisan route:cache
+          php artisan view:cache
+
+      - name: Run unit tests only
+        run: php artisan test --testsuite=Unit
+
+      - name: Clear caches after tests
+        run: |
+          php artisan config:clear
+          php artisan route:clear
+          php artisan view:clear
+
+  deploy:
+    name: Deploy via SSH
+    needs: build_and_test
+    runs-on: self-hosted
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup SSH connection
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SERVER_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H localhost >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Connect to server via SSH and update code
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            ${{ secrets.SERVER_USERNAME }}@localhost \
+            "cd ${{ secrets.DEPLOY_PATH }} && \
+             if [ -d .git ]; then \
+               git fetch origin ${{ secrets.BRANCH_NAME }} && \
+               git reset --hard origin/${{ secrets.BRANCH_NAME }} && \
+               git clean -fd; \
+             else \
+               git clone https://github.com/${{ github.repository }} . && \
+               git checkout ${{ secrets.BRANCH_NAME }} || true; \
+             fi"
+
+      - name: Install Composer dependencies via SSH
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            ${{ secrets.SERVER_USERNAME }}@localhost \
+            "cd ${{ secrets.DEPLOY_PATH }} && \
+             composer install --no-interaction --no-progress --prefer-dist --optimize-autoloader"
+
+      - name: Run database migrations via SSH
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            ${{ secrets.SERVER_USERNAME }}@localhost \
+            "cd ${{ secrets.DEPLOY_PATH }} && \
+             php artisan migrate --force"
+
+      - name: Clear and cache Laravel via SSH
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            ${{ secrets.SERVER_USERNAME }}@localhost \
+            "cd ${{ secrets.DEPLOY_PATH }} && \
+             php artisan config:clear && \
+             php artisan route:clear && \
+             php artisan view:clear && \
+             php artisan config:cache && \
+             php artisan route:cache && \
+             php artisan view:cache"
+
+      - name: Conditional step example (with static keyword false)
+        if: false
+        run: |
+          echo "This step will never run due to static keyword false"
+
+      - name: Cleanup SSH key
+        if: always()
+        run: |
+          rm -f ~/.ssh/deploy_key
+      
+      - name: Deployment Summary
+        if: always()
+        run: |
+          echo "## Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- **Status**: ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Branch**: ${{ secrets.BRANCH_NAME || 'main' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Commit**: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Triggered by**: ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Server**: localhost" >> $GITHUB_STEP_SUMMARY
